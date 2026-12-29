@@ -1,3 +1,6 @@
+#include "safety.hpp"
+#include <climits>
+#include <limits>
 #include <iostream>
 #include <vector>
 #include <algorithm>
@@ -30,7 +33,7 @@ using namespace std;
 
 // Global configuration
 int nprocesses = 5, nresources = 4;
-vector<int> seq;
+
 atomic<bool> simulation_running(false);
 mutex mtx;
 condition_variable cv;
@@ -149,47 +152,8 @@ void DisplayAllocationTable(const vector<process>& processes) {
     LogAction("Display", "Allocation table displayed");
 }
 
-bool IsSafe(vector<process> processes, vector<int> available) {
-    vector<int> work = available;
-    vector<bool> finish(nprocesses, false);
-    seq.clear();
-
-    while (true) {
-        bool found = false;
-        for (int i = 0; i < nprocesses; i++) {
-            if (!finish[i] && !processes[i].status) {
-                bool can_allocate = true;
-                for (int j = 0; j < nresources; j++) {
-                    if (processes[i].Need[j] > work[j]) {
-                        can_allocate = false;
-                        break;
-                    }
-                }
-                if (can_allocate) {
-                    for (int j = 0; j < nresources; j++) {
-                        work[j] += processes[i].Allocation[j];
-                    }
-                    finish[i] = true;
-                    seq.push_back(i);
-                    found = true;
-
-                    // Record history
-                    AllocationHistory h;
-                    h.pid = i;
-                    h.resources = processes[i].Allocation;
-                    h.timestamp = time(nullptr);
-                    h.action = "allocate";
-                    history.push_back(h);
-                }
-            }
-        }
-        if (!found) break;
-    }
-
-    for (int i = 0; i < nprocesses; i++) {
-        if (!finish[i] && !processes[i].status) return false;
-    }
-    return true;
+bool IsSafe(const vector<process>& jobs, const vector<int>& free) {
+    return banker::check(jobs, free);
 }
 
 // ======================== Enhanced Features ========================
@@ -883,7 +847,7 @@ void InitializeSystem() {
 
 void DisplayMainMenu() {
     cout << "\n" << BOLD << "=== DEADLOCK AVOIDANCE SYSTEM ===" << RESET;
-    cout << "\n1. Check Safe State";
+    cout << "\n1. Explain safety and blocked resources";
     cout << "\n2. Request Resources";
     cout << "\n3. Release Resources";
     cout << "\n4. Add Process";
@@ -909,7 +873,46 @@ void DisplayMainMenu() {
     cout << "\n\nEnter your choice: ";
 }
 
-int main() {
+int explainInput() {
+    int count, width;
+    if (!(cin >> count >> width) || count < 1 || count > 256 || width < 1 || width > 64)
+        throw invalid_argument("Expected 1..256 processes and 1..64 resource types");
+    auto row = [width]() {
+        vector<int> values(width);
+        for (int& value : values)
+            if (!(cin >> value) || value < 0)
+                throw invalid_argument("Expected a complete row of nonnegative integers");
+        return values;
+    };
+    auto free = row();
+    vector<process> jobs(count);
+    for (int i = 0; i < count; ++i) {
+        auto& p = jobs[i];
+        p.id = i;
+        p.status = false;
+        p.Allocation = row();
+        p.Max = row();
+        for (int j = 0; j < width; ++j) {
+            if (p.Max[j] < p.Allocation[j])
+                throw invalid_argument("Allocation exceeds maximum for P" + to_string(i));
+            p.Need.push_back(p.Max[j] - p.Allocation[j]);
+        }
+    }
+    string extra;
+    if (cin >> extra) throw invalid_argument("Unexpected trailing input");
+    return banker::check(jobs, free, &cout) ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        try {
+            if (argc == 2 && string(argv[1]) == "--explain") return explainInput();
+            throw invalid_argument("Usage: banker [--explain]");
+        } catch (const exception& error) {
+            cerr << "Invalid scenario: " << error.what() << endl;
+            return 2;
+        }
+    }
     srand(time(NULL));
     InitializeSystem();
 
@@ -917,22 +920,14 @@ int main() {
     int option = 0;
     do {
         DisplayMainMenu();
-        getline(cin, choice);
+        if (!getline(cin, choice)) break;
 
         try {
             option = stoi(choice);
             switch (option) {
                 case 1: {
-                    if (IsSafe(processes, available)) {
-                        cout << GREEN << "System is in safe state. Sequence: ";
-                        for (int i = 0; i < seq.size(); i++) {
-                            cout << "P" << seq[i];
-                            if (i < seq.size() - 1) cout << " → ";
-                        }
-                        cout << RESET << endl;
-                    } else {
-                        cout << RED << "System is in unsafe state!" << RESET << endl;
-                    }
+                    lock_guard<mutex> lock(mtx);
+                    banker::check(processes, available, &cout);
                     break;
                 }
                 case 2: {
@@ -1039,7 +1034,7 @@ int main() {
 
         if (option != 23) {
             cout << "\nPress Enter to continue...";
-            cin.ignore(numeric_limits<streamsize>::max(), '\n');
+            if (option != 1) cin.ignore(numeric_limits<streamsize>::max(), '\n');
             cin.get();
         }
     } while (choice != "23");
